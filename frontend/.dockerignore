@@ -1,0 +1,6 @@
+node_modules
+node_modules_prod
+.git
+.next/cache
+*.md
+*.log
