@@ -7,11 +7,9 @@ services:
     ports:
       - "5000:5000"
     environment:
-      - ConnectionStrings__DefaultConnection=Server=host.docker.internal;Port=3306;Database=SaaS_Monitor;User=root;Password=testingcreation@1;
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - ConnectionStrings__DefaultConnection=Server=mariadb;Port=3306;Database=SaaS_Monitor;User=root;Password=Arzserver123;
     networks:
-      - monitor-net
+      - arz-network
     restart: unless-stopped
 
   frontend:
@@ -24,9 +22,9 @@ services:
     depends_on:
       - backend
     networks:
-      - monitor-net
+      - arz-network
     restart: unless-stopped
 
 networks:
-  monitor-net:
-    driver: bridge
+  arz-network:
+    external: true
