@@ -41,8 +41,16 @@ public class TaskLogController : ControllerBase
     public async Task<ActionResult<TaskLog>> GetTask(int id)
     {
         var task = await _context.TaskLogs.FindAsync(id);
-        return task is null ? NotFound() : Ok(task);
+        if (task is null) return NotFound();
+
+        // Concurrency token. Callers read it here and echo it back as If-Match
+        // on PATCH so a stale writer gets a 412 instead of silently winning.
+        Response.Headers["ETag"] = BuildETag(task);
+        return Ok(task);
     }
+
+    private static string BuildETag(TaskLog task) =>
+        "\"" + (task.UpdatedAt ?? task.CreatedAt).ToUniversalTime().Ticks + "\"";
 
     // POST: api/tasklog
     [HttpPost]
@@ -67,6 +75,24 @@ public class TaskLogController : ControllerBase
         var task = await _context.TaskLogs.FindAsync(id);
         if (task is null) return NotFound();
 
+        // Optimistic concurrency. If-Match is optional, so every existing caller
+        // keeps working; callers that send it get protection against overwriting
+        // a change they never saw.
+        var ifMatch = Request.Headers["If-Match"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(ifMatch))
+        {
+            var current = BuildETag(task);
+            var isWildcard = ifMatch.Trim() == "*";
+            if (!isWildcard && ifMatch.Trim() != current)
+            {
+                return StatusCode(StatusCodes.Status412PreconditionFailed, new
+                {
+                    message = "The task changed since you read it. Re-read and retry.",
+                    currentETag = current
+                });
+            }
+        }
+
         // Update only provided fields
         if (request.Status != null)
         {
@@ -89,14 +115,70 @@ public class TaskLogController : ControllerBase
             task.Priority = request.Priority;
         }
 
-        if (request.Description != null)
-            task.Description = request.Description;
+        // Description handling.
+        //
+        // Historically `notes` was accepted as an alias that ASSIGNED over
+        // Description (`task.Description = request.Notes`). Because PATCH requests
+        // routinely carry {"notes": "one-line status"}, that silently destroyed
+        // long descriptions: ticket #9105 lost 28,914 characters this way, and
+        // `notes` also won over an explicit `description` in the same payload.
+        //
+        // `notes` is no longer an assignment target. It is only an APPEND gesture:
+        //   - a no-op when it adds nothing
+        //   - appended under a `---` separator when it carries new content
+        //   - rejected (400) when it would rewrite an existing description
+        // Never destructive, never a silent overwrite.
+        if (request.Description != null && request.Notes != null &&
+            request.Description != request.Notes)
+        {
+            return BadRequest(new
+            {
+                message = "Supply either 'description' or 'notes', not both.",
+                detail = "'notes' is append-only for legacy callers. Use 'description' for a full rewrite."
+            });
+        }
 
-        if (request.Notes != null)
-            task.Description = request.Notes; // Notes maps to Description
+        var incoming = request.Description ?? request.Notes;
+
+        if (incoming != null)
+        {
+            var current = task.Description ?? string.Empty;
+
+            // A caller that sends back what it read is a no-op, not an edit.
+            if (incoming == current)
+            {
+                // nothing to persist
+            }
+            else if (request.Description != null)
+            {
+                // Explicit description = intentional full rewrite.
+                task.Description = incoming;
+            }
+            else if (string.IsNullOrWhiteSpace(current))
+            {
+                task.Description = incoming;
+            }
+            else if (incoming.Trim().Length < current.Trim().Length)
+            {
+                // The #9105 shape: a short remark aimed at a long body.
+                return BadRequest(new
+                {
+                    message = "Refusing to replace a longer description with a shorter 'notes' value.",
+                    currentLength = current.Length,
+                    incomingLength = incoming.Length,
+                    detail = "Send the full text as 'description', or omit the field to leave it untouched."
+                });
+            }
+            else if (!current.Contains(incoming.Trim()))
+            {
+                task.Description = current + "\n\n---\n\n" + incoming;
+            }
+        }
 
         task.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync();
+
+        Response.Headers["ETag"] = BuildETag(task);
 
         // Send notifications for significant changes
         if (request.Status != null)
@@ -237,6 +319,13 @@ public class TaskUpdateRequest
     public int? Progress { get; set; }
     public string? AssignedTo { get; set; }
     public string? Priority { get; set; }
+
+    /// <summary>Full rewrite of the description. Only this field may shorten it.</summary>
     public string? Description { get; set; }
-    public string? Notes { get; set; } // Alias for Description
+
+    /// <summary>
+    /// Legacy append-only alias kept so existing callers do not break.
+    /// It can never overwrite an existing description (see PatchTask).
+    /// </summary>
+    public string? Notes { get; set; }
 }
